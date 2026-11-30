@@ -1,6 +1,7 @@
 #include "addon_api.h"
 #include <sqlite3.h>
 #include <algorithm>
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -12,8 +13,16 @@
 
 constexpr const char* ADDON_ID = "bpa_offauth";
 constexpr const char* ADDON_NAME = "Offline Auth";
-constexpr const char* ADDON_VERSION = "0.1.1";
+constexpr const char* ADDON_VERSION = "0.1.2";
 constexpr const char* CONFIG_FILE = "offauth.sqlite";
+
+// How many server ticks of movement we let through right after a player joins.
+// The server teleports the player to their real spawn position during this
+// window, and cancelling that makes the client glitch.
+constexpr int JOIN_GRACE_TICKS = 4;
+
+// How often the "please log in" reminder is re-sent to frozen players.
+constexpr std::chrono::milliseconds LOGIN_REMINDER_INTERVAL{1500};
 
 constexpr std::string_view legalCharacters =
     "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
@@ -161,7 +170,17 @@ static bool VerifyAccount(const std::string& username, const std::string& passwo
     return ok;
 }
 
-std::vector<std::string> frozenPlayerNames;
+using Clock = std::chrono::steady_clock;
+
+struct FrozenState {
+    std::string name;
+    int graceTicks;                 // movement is allowed while this is > 0
+    Clock::time_point nextReminder; // when to re-send the login prompt
+};
+
+std::vector<FrozenState> frozenPlayers;
+
+constexpr const char* LOGIN_PROMPT = "Please use /register <password> or /login <password>";
 
 std::string GetUsername(const bp_api* _api, bp_player* _player) {
     if (!_player) return {};
@@ -169,17 +188,29 @@ std::string GetUsername(const bp_api* _api, bp_player* _player) {
     return name ? std::string(name) : std::string();
 }
 
-bool IsFrozenPlayer(const bp_api* _api, bp_player* _player) {
-    if (!_player) return false;
-    return std::ranges::find(frozenPlayerNames, GetUsername(_api, _player)) != frozenPlayerNames.end();
+FrozenState* FindFrozen(const std::string& _username) {
+    auto it = std::ranges::find(frozenPlayers, _username, &FrozenState::name);
+    return it != frozenPlayers.end() ? &*it : nullptr;
 }
 
-void FreezePlayer(const std::string& _username) {
-    frozenPlayerNames.push_back(_username);
+bool IsFrozenPlayer(const bp_api* _api, bp_player* _player) {
+    if (!_player) return false;
+    return FindFrozen(GetUsername(_api, _player)) != nullptr;
+}
+
+bool IsFrozenEntity(const bp_api* _api, bp_entity* _entity) {
+    if (!_entity) return false;
+    return IsFrozenPlayer(_api, _api->entity.toPlayer(_entity));
 }
 
 void UnfreezePlayer(const std::string& _username) {
-    std::erase(frozenPlayerNames, _username);
+    std::erase_if(frozenPlayers, [&](const FrozenState& f) { return f.name == _username; });
+}
+
+void FreezePlayer(const std::string& _username) {
+    UnfreezePlayer(_username); // never keep duplicates
+    frozenPlayers.push_back({_username, JOIN_GRACE_TICKS,
+                             Clock::now() + LOGIN_REMINDER_INTERVAL});
 }
 
 // The player who ran the command. Returns NULL for the console or if no match.
@@ -309,7 +340,7 @@ void OnPlayerJoin(const bp_api* api, const bp_player_join_event* ev) {
 
     const auto username = GetUsername(api, ev->player);
     FreezePlayer(username);
-    api->player.sendMessage(ev->player, "Please use /register <password> or /login <password>");
+    api->player.sendMessage(ev->player, LOGIN_PROMPT);
 }
 
 void OnPlayerLeave(const bp_api* api, const bp_player_leave_event* ev) {
@@ -327,9 +358,80 @@ void OnPlayerChat(const bp_api* api, bp_player_chat_event* ev) {
 }
 
 void OnMovementAttempt(const bp_api* api, bp_player_move_event* ev) {
+    FrozenState* frozen = FindFrozen(GetUsername(api, ev->player));
+    if (!frozen)
+        return;
+
+    // Let the first couple of ticks through so the server's teleport to the
+    // player's real start position doesn't get cancelled (that causes a glitch).
+    if (frozen->graceTicks > 0)
+        return;
+
     // Block movement while the player is frozen
+    ev->cancel = true;
+}
+
+void OnEntityDamage(const bp_api* api, bp_entity_damage_event* ev) {
+    // Frozen players can't hurt anything, and nothing can hurt (or knock back)
+    // a frozen player.
+    if (IsFrozenEntity(api, ev->entity) || IsFrozenEntity(api, ev->attacker))
+        ev->cancel = true;
+}
+
+// Re-send the real block so the client doesn't keep a ghost block after a cancel
+static void ResyncBlock(const bp_api* api, bp_world* world, bp_block_pos pos) {
+    if (!world) return;
+    api->world.sendBlockUpdate(world, pos, api->world.getBlock(world, pos));
+}
+
+void OnBlockBreak(const bp_api* api, bp_block_break_event* ev) {
+    if (!IsFrozenPlayer(api, ev->player))
+        return;
+    ev->cancel = true;
+    ResyncBlock(api, ev->world, ev->blockPos);
+}
+
+void OnBlockPlace(const bp_api* api, bp_block_place_event* ev) {
+    if (!IsFrozenPlayer(api, ev->player))
+        return;
+    ev->cancel = true;
+    ResyncBlock(api, ev->world, ev->blockPos);
+}
+
+void OnBlockUse(const bp_api* api, bp_block_use_event* ev) {
     if (IsFrozenPlayer(api, ev->player))
         ev->cancel = true;
+}
+
+void OnItemUse(const bp_api* api, bp_item_use_event* ev) {
+    if (IsFrozenPlayer(api, ev->player))
+        ev->cancel = true;
+}
+
+void OnServerTick(const bp_api* api, const bp_server_tick_event*) {
+    if (frozenPlayers.empty())
+        return;
+
+    const auto now = Clock::now();
+    const int count = api->server.getPlayerCount(api);
+    for (int i = 0; i < count; ++i) {
+        bp_player* player = api->server.getPlayerAt(api, i);
+        if (!player)
+            continue;
+
+        FrozenState* frozen = FindFrozen(GetUsername(api, player));
+        if (!frozen)
+            continue;
+
+        if (frozen->graceTicks > 0)
+            --frozen->graceTicks;
+
+        // Repeat the prompt so it can't scroll away or get lost in the chat
+        if (now >= frozen->nextReminder) {
+            api->player.sendMessage(player, LOGIN_PROMPT);
+            frozen->nextReminder = now + LOGIN_REMINDER_INTERVAL;
+        }
+    }
 }
 
 void OnAddonLoad(const bp_api* api) {
@@ -358,6 +460,12 @@ extern "C"
 	info.events.playerLeave = OnPlayerLeave;
 	info.events.playerChat = OnPlayerChat;
 	info.events.playerMove = OnMovementAttempt;
+	info.events.entityDamage = OnEntityDamage;
+	info.events.blockBreak = OnBlockBreak;
+	info.events.blockPlace = OnBlockPlace;
+	info.events.blockUse = OnBlockUse;
+	info.events.itemUse = OnItemUse;
+	info.events.serverTick = OnServerTick;
 	info.events.addonLoad = OnAddonLoad;
 	info.events.addonUnload = OnAddonUnload;
 	return info;
