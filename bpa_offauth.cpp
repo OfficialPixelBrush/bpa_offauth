@@ -13,13 +13,13 @@
 
 constexpr const char* ADDON_ID = "bpa_offauth";
 constexpr const char* ADDON_NAME = "Offline Auth";
-constexpr const char* ADDON_VERSION = "0.1.2";
+constexpr const char* ADDON_VERSION = "0.1.3";
 constexpr const char* CONFIG_FILE = "offauth.sqlite";
 
 // How many server ticks of movement we let through right after a player joins.
 // The server teleports the player to their real spawn position during this
 // window, and cancelling that makes the client glitch.
-constexpr int JOIN_GRACE_TICKS = 4;
+constexpr int JOIN_GRACE_TICKS = 6;
 
 // How often the "please log in" reminder is re-sent to frozen players.
 constexpr std::chrono::milliseconds LOGIN_REMINDER_INTERVAL{1500};
@@ -172,8 +172,11 @@ static bool VerifyAccount(const std::string& username, const std::string& passwo
 
 using Clock = std::chrono::steady_clock;
 
+// Frozen players are tracked by their bp_player* (removed again on leave), so the
+// hot paths (move, tick, damage, block and item events) never have to call
+// getUsername, which fires many times per second.
 struct FrozenState {
-    std::string name;
+    bp_player* player;
     int graceTicks;                 // movement is allowed while this is > 0
     Clock::time_point nextReminder; // when to re-send the login prompt
 };
@@ -188,28 +191,33 @@ std::string GetUsername(const bp_api* _api, bp_player* _player) {
     return name ? std::string(name) : std::string();
 }
 
-FrozenState* FindFrozen(const std::string& _username) {
-    auto it = std::ranges::find(frozenPlayers, _username, &FrozenState::name);
+FrozenState* FindFrozen(bp_player* _player) {
+    if (!_player) return nullptr;
+    auto it = std::ranges::find(frozenPlayers, _player, &FrozenState::player);
     return it != frozenPlayers.end() ? &*it : nullptr;
 }
 
-bool IsFrozenPlayer(const bp_api* _api, bp_player* _player) {
-    if (!_player) return false;
-    return FindFrozen(GetUsername(_api, _player)) != nullptr;
+bool IsFrozenPlayer(bp_player* _player) {
+    return FindFrozen(_player) != nullptr;
 }
 
+// Compares against the entities of players we track instead of calling toPlayer
+// on arbitrary entities (mobs, arrows, ...), so no unknown pointer is ever
+// treated as a player.
 bool IsFrozenEntity(const bp_api* _api, bp_entity* _entity) {
     if (!_entity) return false;
-    return IsFrozenPlayer(_api, _api->entity.toPlayer(_entity));
+    return std::ranges::any_of(frozenPlayers, [&](const FrozenState& f) {
+        return _api->player.getEntity(f.player) == _entity;
+    });
 }
 
-void UnfreezePlayer(const std::string& _username) {
-    std::erase_if(frozenPlayers, [&](const FrozenState& f) { return f.name == _username; });
+void UnfreezePlayer(bp_player* _player) {
+    std::erase_if(frozenPlayers, [&](const FrozenState& f) { return f.player == _player; });
 }
 
-void FreezePlayer(const std::string& _username) {
-    UnfreezePlayer(_username); // never keep duplicates
-    frozenPlayers.push_back({_username, JOIN_GRACE_TICKS,
+void FreezePlayer(bp_player* _player) {
+    UnfreezePlayer(_player); // never keep duplicates
+    frozenPlayers.push_back({_player, JOIN_GRACE_TICKS,
                              Clock::now() + LOGIN_REMINDER_INTERVAL});
 }
 
@@ -267,7 +275,7 @@ void CmdRegister(const bp_api* _api, const bp_cmd_action_ctx* _ctx, void*) {
     }
 
     _api->cmd.sendActionFeedback(_ctx, std::format("Registered {}!", username).c_str());
-    UnfreezePlayer(username);
+    UnfreezePlayer(player);
 }
 
 void CmdLogin(const bp_api* _api, const bp_cmd_action_ctx* _ctx, void*) {
@@ -305,7 +313,7 @@ void CmdLogin(const bp_api* _api, const bp_cmd_action_ctx* _ctx, void*) {
     }
 
     _api->cmd.sendActionFeedback(_ctx, std::format("Logged in as {}!", username).c_str());
-    UnfreezePlayer(username);
+    UnfreezePlayer(player);
 }
 
 void RegisterCommands(const bp_api* _api) {
@@ -332,33 +340,26 @@ void OnPlayerJoin(const bp_api* api, const bp_player_join_event* ev) {
     if (!ev->player)
         return;
 
-    const char* rawName = api->player.getUsername(ev->player);
-    printf("[debug] join player=%p rawName=%p len=%zu name='%s'\n",
-           (void*)ev->player, (const void*)rawName,
-           rawName ? strlen(rawName) : 0, rawName ? rawName : "(null)");
-    // (needs <cstdio> and <cstring>)
-
-    const auto username = GetUsername(api, ev->player);
-    FreezePlayer(username);
+    FreezePlayer(ev->player);
     api->player.sendMessage(ev->player, LOGIN_PROMPT);
 }
 
-void OnPlayerLeave(const bp_api* api, const bp_player_leave_event* ev) {
-    UnfreezePlayer(GetUsername(api, ev->player));
+void OnPlayerLeave(const bp_api*, const bp_player_leave_event* ev) {
+    UnfreezePlayer(ev->player);
 }
 
 void OnPlayerChat(const bp_api* api, bp_player_chat_event* ev) {
     // Pass commands
 	if (ev->message[0] == '/')
 		return;
-    if (IsFrozenPlayer(api, ev->player)) {
+    if (IsFrozenPlayer(ev->player)) {
         api->player.sendMessage(ev->player, "Please log in to chat!");
         ev->cancel = true;
     }
 }
 
-void OnMovementAttempt(const bp_api* api, bp_player_move_event* ev) {
-    FrozenState* frozen = FindFrozen(GetUsername(api, ev->player));
+void OnMovementAttempt(const bp_api*, bp_player_move_event* ev) {
+    FrozenState* frozen = FindFrozen(ev->player);
     if (!frozen)
         return;
 
@@ -385,26 +386,26 @@ static void ResyncBlock(const bp_api* api, bp_world* world, bp_block_pos pos) {
 }
 
 void OnBlockBreak(const bp_api* api, bp_block_break_event* ev) {
-    if (!IsFrozenPlayer(api, ev->player))
+    if (!IsFrozenPlayer(ev->player))
         return;
     ev->cancel = true;
     ResyncBlock(api, ev->world, ev->blockPos);
 }
 
 void OnBlockPlace(const bp_api* api, bp_block_place_event* ev) {
-    if (!IsFrozenPlayer(api, ev->player))
+    if (!IsFrozenPlayer(ev->player))
         return;
     ev->cancel = true;
     ResyncBlock(api, ev->world, ev->blockPos);
 }
 
-void OnBlockUse(const bp_api* api, bp_block_use_event* ev) {
-    if (IsFrozenPlayer(api, ev->player))
+void OnBlockUse(const bp_api*, bp_block_use_event* ev) {
+    if (IsFrozenPlayer(ev->player))
         ev->cancel = true;
 }
 
-void OnItemUse(const bp_api* api, bp_item_use_event* ev) {
-    if (IsFrozenPlayer(api, ev->player))
+void OnItemUse(const bp_api*, bp_item_use_event* ev) {
+    if (IsFrozenPlayer(ev->player))
         ev->cancel = true;
 }
 
@@ -413,23 +414,14 @@ void OnServerTick(const bp_api* api, const bp_server_tick_event*) {
         return;
 
     const auto now = Clock::now();
-    const int count = api->server.getPlayerCount(api);
-    for (int i = 0; i < count; ++i) {
-        bp_player* player = api->server.getPlayerAt(api, i);
-        if (!player)
-            continue;
-
-        FrozenState* frozen = FindFrozen(GetUsername(api, player));
-        if (!frozen)
-            continue;
-
-        if (frozen->graceTicks > 0)
-            --frozen->graceTicks;
+    for (FrozenState& frozen : frozenPlayers) {
+        if (frozen.graceTicks > 0)
+            --frozen.graceTicks;
 
         // Repeat the prompt so it can't scroll away or get lost in the chat
-        if (now >= frozen->nextReminder) {
-            api->player.sendMessage(player, LOGIN_PROMPT);
-            frozen->nextReminder = now + LOGIN_REMINDER_INTERVAL;
+        if (now >= frozen.nextReminder) {
+            api->player.sendMessage(frozen.player, LOGIN_PROMPT);
+            frozen.nextReminder = now + LOGIN_REMINDER_INTERVAL;
         }
     }
 }
