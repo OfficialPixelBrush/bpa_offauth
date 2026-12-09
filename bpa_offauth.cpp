@@ -13,7 +13,7 @@
 
 constexpr const char* ADDON_ID = "bpa_offauth";
 constexpr const char* ADDON_NAME = "Offline Auth";
-constexpr const char* ADDON_VERSION = "0.1.3";
+constexpr const char* ADDON_VERSION = "0.7.0";
 constexpr const char* CONFIG_FILE = "offauth.sqlite";
 
 // How many server ticks of movement we let through right after a player joins.
