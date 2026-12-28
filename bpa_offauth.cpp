@@ -13,7 +13,7 @@
 
 constexpr const char* ADDON_ID = "bpa_offauth";
 constexpr const char* ADDON_NAME = "Offline Auth";
-constexpr const char* ADDON_VERSION = "0.7.1";
+constexpr const char* ADDON_VERSION = "0.7.2";
 constexpr const char* CONFIG_FILE = "offauth.sqlite";
 
 // How many server ticks of movement we let through right after a player joins.
@@ -348,14 +348,18 @@ void OnPlayerLeave(const bp_api*, const bp_player_leave_event* ev) {
     UnfreezePlayer(ev->player);
 }
 
+// The only commands a player may run before logging in
+static bool IsAuthCommand(std::string_view message) {
+    return message.starts_with("/login ") || message.starts_with("/register ");
+}
+
+// The server raises this for commands too, so cancelling also blocks them
 void OnPlayerChat(const bp_api* api, bp_player_chat_event* ev) {
-    // Pass commands
-	if (ev->message[0] == '/')
-		return;
-    if (IsFrozenPlayer(ev->player)) {
-        api->player.sendMessage(ev->player, "Please log in to chat!");
-        ev->cancel = true;
-    }
+    if (!IsFrozenPlayer(ev->player) || IsAuthCommand(ev->message))
+        return;
+
+    api->player.sendMessage(ev->player, LOGIN_PROMPT);
+    ev->cancel = true;
 }
 
 void OnMovementAttempt(const bp_api*, bp_player_move_event* ev) {
